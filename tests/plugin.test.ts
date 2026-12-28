@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as vite8 from "vite";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import plugin, { type StablePortOptions, stablePort } from "../src/index.ts";
+import plugin, { projectPort, type StablePortOptions } from "../src/index.ts";
 import { choices } from "../src/ports.ts";
 
 type Vite = typeof vite8;
@@ -53,7 +53,7 @@ async function dev(
 		root,
 		configFile: false,
 		customLogger: logger,
-		plugins: [plugin({ enabled: true, ...options })],
+		plugins: [plugin(options)],
 		server: { watch: null, ...server },
 	});
 	closers.push(() => started.close());
@@ -63,31 +63,22 @@ async function dev(
 	return { server: started, port, lines };
 }
 
-test("choices are fixed for a name", () => {
-	expect(choices("me/app:web", "dev").slice(0, 3)).toMatchInlineSnapshot(`
-		[
-		  14662,
-		  28664,
-		  16633,
-		]
-	`);
-	expect(choices("me/app:web", "preview")[0]).not.toBe(
-		choices("me/app:web", "dev")[0],
-	);
+test.each(["dev", "preview"] as const)("%s ports never change", (kind) => {
+	expect(choices("me/app:web", kind)).toMatchSnapshot();
 });
 
 describe.each(versions)("vite %s", (_version, vite) => {
 	test("serves on the project's port", async () => {
 		const name = project();
 		const { port } = await dev({ name }, {}, vite);
-		expect(port()).toBe(await stablePort({ name }));
+		expect(port()).toBe(await projectPort({ name }));
 	});
 
 	test("keeps its port through a restart", async () => {
 		const name = project();
 		const { server, port } = await dev({ name }, {}, vite);
 		await server.restart();
-		expect(port()).toBe(await stablePort({ name }));
+		expect(port()).toBe(await projectPort({ name }));
 	});
 
 	test("keeps a second choice through a restart", async () => {
@@ -99,6 +90,7 @@ describe.each(versions)("vite %s", (_version, vite) => {
 		expect(lines.join("\n")).toContain(`Port ${first} is taken`);
 		await server.restart();
 		expect(port()).toBe(second);
+		expect(lines.join("\n").match(/is taken/g)).toHaveLength(1);
 	});
 
 	test("previews on a port of its own", async () => {
@@ -108,12 +100,35 @@ describe.each(versions)("vite %s", (_version, vite) => {
 			configFile: false,
 			logLevel: "silent",
 			build: { outDir: "." },
-			plugins: [plugin({ enabled: true, name })],
+			plugins: [plugin({ name })],
 		});
 		closers.push(() => preview.close());
 		expect((preview.httpServer.address() as AddressInfo).port).toBe(
-			await stablePort({ name, kind: "preview" }),
+			await projectPort({ name, kind: "preview" }),
 		);
+	});
+
+	test("whenTaken: fail refuses a port held on one interface", async () => {
+		const name = project();
+		const [first] = choices(name, "dev");
+		await occupy(first as number, "127.0.0.1");
+		await expect(dev({ name, whenTaken: "fail" }, {}, vite)).rejects.toThrow(
+			`Port ${first} is taken`,
+		);
+	});
+
+	test("whenTaken: fail keeps its port through a restart", async () => {
+		const name = project();
+		const { server, port } = await dev({ name, whenTaken: "fail" }, {}, vite);
+		await server.restart();
+		expect(port()).toBe(await projectPort({ name }));
+	});
+
+	test("counts up when all ten are taken", async () => {
+		const name = project();
+		const ports = choices(name, "dev");
+		for (const port of ports) await occupy(port, "0.0.0.0");
+		expect((await dev({ name }, {}, vite)).port()).toBe((ports[0] ?? 0) + 1);
 	});
 
 	test("leaves a port set by the user", async () => {
@@ -130,7 +145,7 @@ test("a second copy takes the second choice", async () => {
 	expect((await dev({ name })).port()).toBe(second);
 });
 
-test.each(["::1", "127.0.0.2"])(
+test.each(["::1", "127.0.0.1"])(
 	"a port held on %s counts as taken",
 	async (host) => {
 		const name = project();
@@ -147,17 +162,30 @@ test("whenTaken: next counts up", async () => {
 	expect((await dev({ name, whenTaken: "next" })).port()).toBe(first + 1);
 });
 
-test.each([
-	["whenTaken: fail", { whenTaken: "fail" }, {}],
-	["Vite's strictPort", {}, { strictPort: true }],
-] as const)("%s refuses to move", async (_label, options, server) => {
+test("Vite's strictPort refuses to move", async () => {
 	const name = project();
 	const [first = 0] = choices(name, "dev");
 	await occupy(first, "::1");
 	await occupy(first, "127.0.0.1");
-	await expect(dev({ name, ...options }, server)).rejects.toThrow(
+	await expect(dev({ name }, { strictPort: true })).rejects.toThrow(
 		"already in use",
 	);
+});
+
+test("without a name, the root decides the port", async () => {
+	const { port } = await dev({});
+	expect(port()).toBe(await projectPort({ cwd: root }));
+});
+
+test("middleware mode is left alone", async () => {
+	const server = await vite8.createServer({
+		root,
+		configFile: false,
+		plugins: [plugin()],
+		server: { middlewareMode: true, ws: false, watch: null },
+	});
+	closers.push(() => server.close());
+	expect(server.config.server.port).toBeLessThan(10_000);
 });
 
 test("enabled: false leaves Vite's port", async () => {

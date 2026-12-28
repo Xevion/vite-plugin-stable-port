@@ -1,5 +1,5 @@
 export {
+	projectPort,
 	type StablePortOptions,
-	stablePort,
-	stablePortPlugin as default,
+	stablePort as default,
 } from "./plugin.ts";

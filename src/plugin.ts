@@ -1,33 +1,34 @@
 import type { Server } from "node:http";
-import type { Plugin, UserConfig } from "vite";
+import type { Logger, Plugin, UserConfig } from "vite";
 import { identify } from "./identity.ts";
-import { choices, firstFree, type Kind } from "./ports.ts";
+import { choices, countUp, firstFree, isFree, type Kind } from "./ports.ts";
 
 const NAME = "vite-plugin-stable-port";
 
 export interface StablePortOptions {
 	/**
 	 * Off leaves Vite's own port.
-	 * @default true, except under Vitest
+	 * @default true
 	 */
 	enabled?: boolean;
-	/** Names the project, in place of its repository and folder. */
+	/** Names the project, in place of its repository and folder. Worktrees stay apart. */
 	name?: string;
 	/**
 	 * When the port is taken: move to the project's next stable port, count up to the
-	 * next free one as Vite does, or fail to start.
+	 * next free one, or fail to start.
 	 * @default "stable"
 	 */
 	whenTaken?: "stable" | "next" | "fail";
 }
 
+type Section = "server" | "preview";
+
 /**
  * Ports this process is serving on. A restart picks its port before the old server lets
- * go, and would otherwise see its own port as taken.
+ * go, and would otherwise see its own port as taken. A second server for the same project
+ * in one process is mistaken for a restart, and left to Vite to move.
  */
 const held = new Map<string, number>();
-
-type Section = "server" | "preview";
 
 /** A port the user set stands, and in middleware mode Vite does not listen. */
 function needsPort(config: UserConfig, section: Section): boolean {
@@ -40,36 +41,39 @@ function isStrict(config: UserConfig, section: Section): boolean {
 	return config[section]?.strictPort ?? config.server?.strictPort ?? false;
 }
 
-async function available(key: string, ports: number[]): Promise<number> {
-	return held.get(key) ?? (await firstFree(ports)) ?? (ports[0] as number);
+async function pick(
+	ports: number[],
+	whenTaken: NonNullable<StablePortOptions["whenTaken"]>,
+): Promise<number> {
+	const first = ports[0] as number;
+	if (whenTaken === "fail") {
+		if (await isFree(first)) return first;
+		throw new Error(`[${NAME}] Port ${first} is taken`);
+	}
+	const own = whenTaken === "stable" ? await firstFree(ports) : undefined;
+	return own ?? (await firstFree(countUp(first))) ?? first;
 }
 
-/** The project's first choice of port, whether or not it is free. */
-export async function stablePort(
+/** The port a project gets when it is free, for use outside Vite. */
+export async function projectPort(
 	options: { cwd?: string; name?: string; kind?: Kind } = {},
 ): Promise<number> {
 	const { cwd = process.cwd(), name, kind = "dev" } = options;
-	const [port] = choices(name ?? (await identify(cwd)), kind);
-	return port as number;
+	return choices(await identify(cwd, name), kind)[0] as number;
 }
 
-export function stablePortPlugin(options: StablePortOptions = {}): Plugin {
-	const { name, whenTaken = "stable" } = options;
-	// Vitest reads the same config and picks ports of its own.
-	const enabled = options.enabled ?? !process.env.VITEST;
-	let key: string | undefined;
-	let moved: string | undefined;
+export function stablePort(options: StablePortOptions = {}): Plugin {
+	const { enabled = true, name, whenTaken = "stable" } = options;
+	let logger: Logger | undefined;
+	let onListening: ((port: number) => void) | undefined;
+	let onClose: (() => void) | undefined;
 
-	function hold(server: Pick<Server, "address" | "once">): void {
-		const owner = key;
-		if (!owner) return;
+	function follow(server: Pick<Server, "address" | "once">): void {
 		server.once("listening", () => {
 			const address = server.address();
 			if (!address || typeof address === "string") return;
-			held.set(owner, address.port);
-			server.once("close", () => {
-				if (held.get(owner) === address.port) held.delete(owner);
-			});
+			onListening?.(address.port);
+			server.once("close", () => onClose?.());
 		});
 	}
 
@@ -82,27 +86,41 @@ export function stablePortPlugin(options: StablePortOptions = {}): Plugin {
 			if (!needsPort(config, section)) return undefined;
 
 			const kind = isPreview ? "preview" : "dev";
-			const identity = name ?? (await identify(config.root ?? process.cwd()));
-			key = `${kind}\0${identity}`;
+			const identity = await identify(config.root ?? process.cwd(), name);
+			const key = `${kind}\0${identity}`;
 			const ports = choices(identity, kind);
 			const first = ports[0] as number;
-			const moves = whenTaken === "stable" && !isStrict(config, section);
-			const port = moves ? await available(key, ports) : first;
-			if (port !== first) moved = `Port ${first} is taken, using ${port}`;
-			const strictPort = whenTaken === "fail" ? { strictPort: true } : {};
-			return { [section]: { port, ...strictPort } };
+			// Vite's own strictPort is left to Vite.
+			const strict = whenTaken !== "fail" && isStrict(config, section);
+			const restarted = held.get(key);
+			const port = restarted ?? (strict ? first : await pick(ports, whenTaken));
+
+			let actual: number | undefined;
+			onClose = () => {
+				if (held.get(key) === actual) held.delete(key);
+			};
+			onListening = (listening) => {
+				actual = listening;
+				held.set(key, listening);
+				if (listening === port && port !== first && !restarted) {
+					logger?.info(`[${NAME}] Port ${first} is taken, using ${port}`);
+				}
+			};
+			return {
+				[section]: { port, ...(whenTaken === "fail" && { strictPort: true }) },
+			};
 		},
 
-		configResolved({ logger }) {
-			if (moved) logger.info(`[${NAME}] ${moved}`);
+		configResolved(resolved) {
+			logger = resolved.logger;
 		},
 
 		configureServer({ httpServer }) {
-			if (httpServer) hold(httpServer as Server);
+			if (httpServer) follow(httpServer as Server);
 		},
 
 		configurePreviewServer({ httpServer }) {
-			hold(httpServer as Server);
+			follow(httpServer as Server);
 		},
 	};
 }

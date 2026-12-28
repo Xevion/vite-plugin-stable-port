@@ -1,0 +1,31 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`dev ports never change 1`] = `
+[
+  14662,
+  28664,
+  16633,
+  31832,
+  18922,
+  12852,
+  11964,
+  10974,
+  20452,
+  22979,
+]
+`;
+
+exports[`preview ports never change 1`] = `
+[
+  17964,
+  15500,
+  10188,
+  11852,
+  17953,
+  31780,
+  12887,
+  16860,
+  26293,
+  11595,
+]
+`;

@@ -10,7 +10,7 @@ const LAST = 32_767;
 /** The one port in the range that browsers refuse to open. */
 const BLOCKED = 10_080;
 
-/** How many stable choices are tried before Vite counts up by itself. */
+/** How many ports a project has of its own. */
 const CHOICES = 10;
 
 /** Every interface, then loopback, which another server can hold on its own. */
@@ -50,9 +50,16 @@ export async function isFree(port: number): Promise<boolean> {
 	return true;
 }
 
-export async function firstFree(ports: number[]): Promise<number | undefined> {
+export async function firstFree(
+	ports: Iterable<number>,
+): Promise<number | undefined> {
 	for (const port of ports) {
 		if (await isFree(port)) return port;
 	}
 	return undefined;
+}
+
+/** Every port from `port` up. */
+export function* countUp(port: number): Generator<number> {
+	for (let next = port; next <= 65_535; next++) yield next;
 }

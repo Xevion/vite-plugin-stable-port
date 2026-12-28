@@ -5,7 +5,8 @@ import { choices } from "./ports.ts";
 
 const USAGE = `Usage: stable-port [folder] [options]
 
-Prints the port vite-plugin-stable-port gives the project in a folder.
+Prints the port vite-plugin-stable-port gives the project in a folder, this one
+unless named.
 
   --preview      The port of vite preview
   --name <name>  The plugin's name option, if the project sets it
@@ -23,10 +24,11 @@ try {
 			help: { type: "boolean", short: "h", default: false },
 		},
 	});
+	if (positionals.length > 1) throw new Error("expected one folder");
 	if (values.help) {
 		process.stdout.write(USAGE);
 	} else {
-		const name = values.name ?? (await identify(positionals[0] ?? "."));
+		const name = await identify(positionals[0] ?? ".", values.name);
 		const ports = choices(name, values.preview ? "preview" : "dev");
 		const output = values.json ? JSON.stringify({ name, ports }) : ports[0];
 		process.stdout.write(`${output}\n`);
